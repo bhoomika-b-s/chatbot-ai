@@ -2,9 +2,9 @@
 
 export const runtime = "nodejs";
 
-const API_URL = "https://api.anthropic.com/v1/messages";
-const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
-const MAX_MESSAGES = 40; // cap history sent per request
+const API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+const MAX_MESSAGES = 40;
 
 const SYSTEM_PROMPT = `You are a friendly, knowledgeable general-purpose AI assistant.
 - Answer questions on any topic clearly, accurately and concisely.
@@ -19,10 +19,10 @@ function jsonError(message, status) {
 }
 
 export async function POST(req) {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
+  const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) {
     return jsonError(
-      "Server is missing ANTHROPIC_API_KEY. Add it to .env.local and restart the dev server.",
+      "Server is missing GROQ_API_KEY. Add it to .env.local and restart the dev server.",
       500
     );
   }
@@ -45,10 +45,6 @@ export async function POST(req) {
     .map((m) => ({ role: m.role, content: m.content }))
     .slice(-MAX_MESSAGES);
 
-  if (!cleaned.length || cleaned[0].role !== "user") {
-    // History must start with a user turn.
-    while (cleaned.length && cleaned[0].role !== "user") cleaned.shift();
-  }
   if (!cleaned.length) return jsonError("No messages provided.", 400);
 
   let upstream;
@@ -57,15 +53,14 @@ export async function POST(req) {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
+        authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
         model: MODEL,
         max_tokens: 2048,
-        system: SYSTEM_PROMPT,
-        messages: cleaned,
         stream: true,
+        // System prompt goes in the messages array for Groq/OpenAI-style APIs
+        messages: [{ role: "system", content: SYSTEM_PROMPT }, ...cleaned],
       }),
     });
   } catch {
@@ -89,7 +84,7 @@ export async function POST(req) {
     return jsonError(friendly, upstream.status === 401 ? 500 : upstream.status);
   }
 
-  // Convert Anthropic SSE into a plain text stream of deltas.
+  // Convert Groq's SSE stream into a plain text stream of deltas.
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
@@ -107,15 +102,11 @@ export async function POST(req) {
           for (const line of lines) {
             if (!line.startsWith("data:")) continue;
             const data = line.slice(5).trim();
-            if (!data) continue;
+            if (!data || data === "[DONE]") continue;
             try {
               const evt = JSON.parse(data);
-              if (evt.type === "content_block_delta" && evt.delta?.type === "text_delta") {
-                controller.enqueue(encoder.encode(evt.delta.text));
-              } else if (evt.type === "error") {
-                controller.error(new Error(evt.error?.message || "Stream error"));
-                return;
-              }
+              const text = evt.choices?.[0]?.delta?.content;
+              if (text) controller.enqueue(encoder.encode(text));
             } catch {
               // ignore partial/non-JSON lines
             }
